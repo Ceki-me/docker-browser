@@ -244,6 +244,11 @@ class DaemonConfig:
     local_ws_url: str = ""
     proxy: ProxySpec | None = None
     geo: ProxyGeo | None = None  # egress geo of the outbound proxy (best-effort)
+    relay_idle_timeout: float = field(
+        default_factory=lambda: float(
+            os.environ.get("CEKI_DAEMON_RELAY_IDLE_TIMEOUT", "90")
+        )
+    )
 
     @property
     def relay_url(self) -> str:
@@ -607,6 +612,43 @@ def _procs_with_display(display: int) -> list[tuple[int, str]]:
     return found
 
 
+class _PopenHandle:
+    """Minimal ``subprocess.Popen``-like handle for a process we did NOT spawn.
+
+    Used by the Xvfb adoption path: the display is already owned by a live
+    host-side Xvfb, so we return a handle carrying its real pid instead of
+    starting our own. Only ``.pid`` is consumed by the daemon
+    (``inst.xvfb_pid = xvfb.pid`` → ``_kill_proc_group``/``_wait_exit``), but
+    poll/wait/terminate/kill are provided for parity with the spawn path.
+    """
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def poll(self) -> int | None:
+        return None if _pid_alive(self.pid) else self.pid
+
+    def wait(self, timeout: float = 15.0) -> int:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not _pid_alive(self.pid):
+                break
+            time.sleep(0.5)
+        return self.pid
+
+    def send_signal(self, sig: int) -> None:
+        try:
+            os.kill(self.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def terminate(self) -> None:
+        self.send_signal(signal.SIGTERM)
+
+    def kill(self) -> None:
+        self.send_signal(signal.SIGKILL)
+
+
 class SpawnManager:
     """Process manager + spawner. Interface mirrors the spec's SpawnManager:
 
@@ -625,6 +667,15 @@ class SpawnManager:
         self._patch_stamp: str | None = None
         self._swept = False
         self._boot_slot = 0
+        # session_id -> unix ts of its last destroy(). Guards the relay's
+        # double-match window: right after session_ended, the relay can still
+        # deliver a second match for the SAME sid (renter's re-rent lands
+        # before the old session is fully gone). Spawning a fresh pair at that
+        # instant orphans it — no second session_ended ever arrives to close
+        # it (relay considers the sid already ended), the watchdog skips it
+        # (extension connects fine -> ready), and the Chrome leaks, holding a
+        # CDP/display slot for the next rent. See test_daemon_relaunch_destroy_race.
+        self._recently_ended: dict[str, float] = {}
         self._captures: list[Any] = []
         self._captures_stop: list[threading.Event] = []
 
@@ -633,6 +684,26 @@ class SpawnManager:
     def active(self) -> dict[str, Instance]:
         with self._lock:
             return dict(self._instances)
+
+    def _prune_recently_ended(self, now: float | None = None) -> None:
+        """Drop gone-ended marks older than the double-match guard window.
+
+        Caller MUST hold ``self._lock`` (callers are inside ``with self._lock``).
+        """
+        now = time.time() if now is None else now
+        cutoff = now - self._respawn_guard_s()
+        stale = [s for s, ts in self._recently_ended.items() if ts < cutoff]
+        for s in stale:
+            del self._recently_ended[s]
+
+    @staticmethod
+    def _respawn_guard_s() -> float:
+        """Cooldown after destroy() during which a relay double-match for the
+        same sid is NOT re-spawned. The relay can deliver a second match right
+        after session_ended (instant re-rent); spawning then orphans a Chrome
+        pair, so hold spawns until the relay has fully closed the sid.
+        """
+        return float(os.environ.get("CEKI_DAEMON_RESPAWN_GUARD_S", "8"))
 
     @staticmethod
     def _connect_timeout_soft() -> float:
@@ -662,6 +733,17 @@ class SpawnManager:
             inst = self._instances.get(session_id)
             if inst is not None:
                 return inst
+            # Relay double-match after session_ended: the old sid is still in
+            # the respawn-guard window — do NOT spawn an orphan pair that no
+            # second session_ended will ever close. Let the renter retry (SDK
+            # re-rents on connect failure) once the window has elapsed.
+            self._prune_recently_ended()
+            if session_id in self._recently_ended:
+                log.info(
+                    "session %s: respawn guard (recently ended) — denying spawn",
+                    session_id,
+                )
+                return None
             if len(self._instances) >= self.cfg.max_sessions:
                 log.warning("session %s: max_sessions reached, denying spawn", session_id)
                 return None
@@ -719,6 +801,12 @@ class SpawnManager:
     def destroy(self, session_id: str, reason: str) -> None:
         with self._lock:
             inst = self._instances.pop(session_id, None)
+        # Remember the end so a relay double-match (resume within the
+        # post-close window) does not re-spawn an orphan pair. Prune old
+        # entries opportunistically to keep the map bounded.
+        with self._lock:
+            self._prune_recently_ended()
+            self._recently_ended[session_id] = time.time()
         if inst is None:
             return
         # Stop any debug-capture manager bound to this instance's CDP port.
@@ -1026,7 +1114,7 @@ class SpawnManager:
                 pid = ext[0][0]
                 log.info("xvfb: adopting host Xvfb on :%d (pid %s)", inst.display, pid)
                 env = dict(os.environ)
-                return _Popen_handle(pid=pid)
+                return _PopenHandle(pid=pid)
             # xwininfo answered but NO process actually owns this display
             # (transient/stale probe success — seen as "adopting host Xvfb on
             # :142 (pid -1)", which left rentals with NO X server → Chrome
@@ -1221,6 +1309,22 @@ class SpawnManager:
             inst.chrome_pid = proc2.pid
             self._discover_ext_id(inst, timeout=30)
             self._handshake(inst)
+            # The relaunch's own handshake is slow (up to ~40s of CDP retries),
+            # so session_ended can land AGAIN while we are inside it — the
+            # first still_alive check above is already stale by then. If the
+            # instance was destroyed meanwhile, kill the just-relaunched pair
+            # so it doesn't orphan a Chrome that holds a CDP/display slot and
+            # wedges the next rent's spawn (live e2e: sequential rents leaked
+            # one browser per cycle).
+            with self._lock:
+                still_alive = self._instances.get(inst.session_id) is inst
+            if not still_alive:
+                log.warning(
+                    "handshake: session %s destroyed during relaunch handshake — reaping relaunched pair",
+                    inst.session_id,
+                )
+                self._kill_group(inst)
+                return
         # 6) opportunistic: drop Yandex's default background tabs (ya.ru,
         #    chrome://wallpaper, alissenger) that eat ~1GB on an idle rent.
         #    Deferred so the extension's session tab (about:blank) opens first;
@@ -1834,6 +1938,14 @@ class ProviderWsClient:
         self._stop = False
         self._reconnect_delay = 1.0
         self._started_at = time.time()
+        # Monotonic ts of the last frame received from the relay. The relay
+        # drives heartbeats (ping every 30s), so a multi-minute silence means
+        # the socket is dead at the TCP level but no FIN/exception surfaced
+        # (half-open after a network blip / relay restart). Without this
+        # watchdog the provider would sit "online in ESTAB" forever, never
+        # reconnecting — observed on prod 43664/43665/43666/6341: silent at
+        # 12:53, relay pong-timeout at 12:55, still dead 5h later.
+        self._last_rx = time.monotonic()
 
     @property
     def relay_url(self) -> str:
@@ -2003,6 +2115,7 @@ class ProviderWsClient:
         """
         try:
             async for raw in ws:
+                self._last_rx = time.monotonic()
                 try:
                     msg = json.loads(raw)
                 except Exception:
@@ -2014,6 +2127,49 @@ class ProviderWsClient:
             raise
         finally:
             inbox.put_nowait(None)
+
+    async def _idle_watchdog(self, ws: Any) -> None:
+        """Force-close the relay socket when it goes silent for too long.
+
+        The relay drives heartbeats itself (ping every ~30s) and the client
+        disables its own keepalive (``ping_interval=None``), so the ONLY way
+        the provider notices a dead link is an inbound frame. If the TCP
+        connection half-opens (network blip, relay restart, lost FIN), no
+        frame ever arrives and no exception fires — ``_read_loop`` just sits
+        in ``async for`` forever (prod 43664/65/66/6341: silent 12:53,
+        relay pong-timeout 12:55, still offline 5h later).
+
+        TTL = 3× relay ping interval (90s by default): 3 missed heartbeats
+        is unambiguous, and no legit relay stalls that long.
+        """
+        # Floor at 0.01s: the env knob must fully control the value (prod
+        # default 90); no production deploy sets it below seconds anyway.
+        timeout = max(0.01, getattr(self.cfg, "relay_idle_timeout", 90.0))
+        try:
+            while True:
+                await asyncio.sleep(timeout)
+                idle_for = time.monotonic() - self._last_rx
+                if idle_for >= timeout:
+                    log.warning(
+                        "provider-ws: no relay message for %.0fs (>=%.0fs) — closing silent socket",
+                        idle_for, timeout,
+                    )
+                    # Graceful close can hang forever on a half-open socket
+                    # (close handshake frames never get a response), which
+                    # would keep _read_loop blocked — so force-close the
+                    # transport. abort() tears down the TCP connection
+                    # immediately; _read_loop then raises ConnectionClosed and
+                    # run() reconnects.
+                    try:
+                        ws.transport.abort()
+                    except Exception:
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+                    return
+        except asyncio.CancelledError:
+            pass
 
     async def run(self) -> None:
         import time as _time
@@ -2034,6 +2190,7 @@ class ProviderWsClient:
                 ) as ws:
                     self.ws = ws
                     self._conn_started = _time.monotonic()
+                    self._last_rx = _time.monotonic()
                     log.info("provider-ws: connected %s", self.relay_url)
                     await self.send({
                         "type": "welcome",
@@ -2056,6 +2213,7 @@ class ProviderWsClient:
                     # the provider offline for the 2nd/3rd session.
                     inbox: asyncio.Queue = asyncio.Queue()
                     reader = asyncio.create_task(self._read_loop(ws, inbox))
+                    watchdog = asyncio.create_task(self._idle_watchdog(ws))
                     handlers: set[asyncio.Task] = set()
                     try:
                         while True:
@@ -2067,9 +2225,10 @@ class ProviderWsClient:
                             t.add_done_callback(handlers.discard)
                     finally:
                         reader.cancel()
+                        watchdog.cancel()
                         for t in list(handlers):
                             t.cancel()
-                        await asyncio.gather(reader, *handlers, return_exceptions=True)
+                        await asyncio.gather(reader, watchdog, *handlers, return_exceptions=True)
                         log.warning("provider-ws: relay closed the connection")
             except asyncio.CancelledError:
                 raise
