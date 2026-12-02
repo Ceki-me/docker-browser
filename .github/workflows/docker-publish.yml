@@ -12,7 +12,7 @@
 # so after pushing we flip the package visibility to public (the repo-scoped
 # GITHUB_TOKEN may update it) — otherwise anonymous `docker pull` fails.
 #
-# Docker Hub (ceki/provider) push activates automatically once the repo has
+# Docker Hub (iwedmak/provider) push activates automatically once the repo has
 # DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets set; without them the Hub login
 # and hub tags are skipped so the job never fails on a missing Hub account.
 
@@ -83,18 +83,20 @@ jobs:
       - name: Compute tags
         id: tags
         run: |
-          # Three images, one per browser flavor (each its own Dockerfile):
+          # Two images, one per browser flavor (each its own Dockerfile):
           #   chromium (Dockerfile)                    -> :latest, :<tag>
-          #   yandex (Dockerfile.yandex)               -> :yandex, :<tag>-yandex
           #   pseudo-yandex (Dockerfile.pseudo-yandex) -> :pseudo-yandex, :<tag>-pseudo-yandex
+          # (yandex flavor is intentionally NOT published — the corporate build
+          # has been broken/unsupported: Dockerfile.yandex is kept for local
+          # builds only.)
           # The flavor tags are always pushed; the release tag (and Hub tags)
           # only exist on a real Release — on workflow_dispatch there is no
           # tag_name.
           HUB="${{ steps.hubcheck.outputs.enabled }}"
-          write_set() { # $1 = flavor suffix ("", -yandex, -pseudo-yandex)
+          write_set() { # $1 = flavor suffix ("", -pseudo-yandex)
             local suffix="$1"
             # File name mirrors the GITHUB_OUTPUT key: hyphens -> underscores
-            # (tags_yandex), and the chromium set (empty suffix) -> tags_chromium.
+            # (tags_pseudo_yandex), and the chromium set (empty suffix) -> tags_chromium.
             local file_suffix="${suffix//-/_}"
             file_suffix="${file_suffix:-_chromium}"
             {
@@ -105,25 +107,24 @@ jobs:
               fi
               if [ "$HUB" = "1" ]; then
                 if [ -z "$suffix" ]; then
-                  echo "ceki/provider:latest"
+                  echo "iwedmak/provider:latest"
                 else
-                  echo "ceki/provider:${suffix#-}"
+                  echo "iwedmak/provider:${suffix#-}"
                 fi
               fi
               if [ -n "${{ github.event.release.tag_name }}" ]; then
                 echo "ghcr.io/ceki-me/docker-browser:${{ github.event.release.tag_name }}${suffix}"
                 if [ "$HUB" = "1" ]; then
-                  echo "ceki/provider:${{ github.event.release.tag_name }}${suffix}"
+                  echo "iwedmak/provider:${{ github.event.release.tag_name }}${suffix}"
                 fi
               fi
             } > "/tmp/tags${file_suffix}"
           }
           write_set ""
-          write_set "-yandex"
           write_set "-pseudo-yandex"
-          # Output names use underscores (tags_yandex, not tags-yandex):
+          # Output names use underscores (tags_pseudo_yandex, not tags-pseudo-yandex):
           # hyphens in expression identifiers are parsed as subtraction.
-          for s in _chromium _yandex _pseudo_yandex; do
+          for s in _chromium _pseudo_yandex; do
             {
               echo "tags${s}<<__CEKI_EOF__"
               cat "/tmp/tags${s}"
@@ -138,14 +139,6 @@ jobs:
           file: Dockerfile
           push: true
           tags: ${{ steps.tags.outputs.tags_chromium }}
-
-      - name: Build and push (yandex)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.yandex
-          push: true
-          tags: ${{ steps.tags.outputs.tags_yandex }}
 
       - name: Build and push (pseudo-yandex)
         uses: docker/build-push-action@v6

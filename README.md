@@ -1,7 +1,7 @@
 # Ceki headless-browser provider (Docker)
 
 Run a **provider** browser for Ceki from Docker. The container starts a real
-browser (Chromium by default, or Yandex / pseudo-Yandex flavors) with the Ceki
+browser (Chromium by default, or the pseudo-Yandex flavor) with the Ceki
 extension installed, injects your provider token and keeps the browser
 **online** so other people can rent it as a public browser.
 
@@ -17,7 +17,7 @@ extension installed, injects your provider token and keeps the browser
 ```bash
 docker run --rm \
   -e CEKI_PROVIDER_TOKEN=<your-token> \
-  ceki/provider
+  iwedmak/provider
 ```
 
 The container starts a virtual display (Xvfb), launches the browser with the
@@ -52,7 +52,7 @@ docker run --rm \
   -e CEKI_PROVIDER_TOKEN=<your-token> \
   -e CEKI_PROVIDER_SCHEDULE_ID=<schedule-id> \
   -e CEKI_DAEMON=1 \
-  ceki/provider
+  iwedmak/provider
 ```
 
 Key daemon env (all optional except the token):
@@ -81,7 +81,7 @@ quota/retention for the persist dir — host-side cleanup owns that.
 |---|---|---|
 | `CEKI_PROVIDER_TOKEN` | — | **Required.** One-time browser token from your dashboard. |
 | `CEKI_PROVIDER_SCHEDULE_ID` | derived | Browser/schedule ID. Usually derived from `/api/browser/me`; set it explicitly to pin the schedule. |
-| `CEKI_PROVIDER_BROWSER` | `chromium` | Browser flavor: `chromium` (system Chromium), `yandex` (real Yandex Browser corporate build), `pseudo-yandex` (Chromium with a per-page YaBrowser UA). |
+| `CEKI_PROVIDER_BROWSER` | `chromium` | Browser flavor: `chromium` (system Chromium), `pseudo-yandex` (Chromium with a per-page YaBrowser UA; the real Yandex corporate build is not published — broken/unsupported). |
 | `CEKI_PROVIDER_VIEWPORT` | `1920x1080` | Browser viewport / resolution (WxH). Full HD by default; drives both the Chromium viewport and the Xvfb screen. |
 | `CEKI_PROVIDER_EXT_DIR` | `/opt/ceki/extension` | Path to the unpacked extension dist (used by the bundled `--load-extension` fallback). |
 | `CEKI_PROVIDER_LOG_LEVEL` | `INFO` | Log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR` (also set by `--verbose`). |
@@ -112,8 +112,8 @@ env control that and the bundled-copy fallback:
 
 | Env var | Default | Description |
 |---|---|---|
-| `CEKI_BROWSER_FLAVOR` | `chromium` | `chromium` \| `yandex` \| `pseudo-yandex` — selects which Dockerfile + image tag to build. |
-| `CEKI_IMAGE` | `ceki/provider:<flavor>` | Override the output image tag. |
+| `CEKI_BROWSER_FLAVOR` | `chromium` | `chromium` \| `pseudo-yandex` — selects which Dockerfile + image tag to build (`yandex` kept for local builds only, not published). |
+| `CEKI_IMAGE` | `iwedmak/provider:<flavor>` | Override the output image tag. |
 | `CEKI_EXT_URL` / `CEKI_EXT_ZIP` / `CEKI_EXT_CRX` / `CEKI_EXT_DIST` | — | Extension source for the build (URL / local zip / local crx / unpacked dir). |
 
 ### Debug capture (opt-in)
@@ -162,12 +162,12 @@ source instead:
 Build a specific browser flavor:
 
 ```bash
-CEKI_BROWSER_FLAVOR=yandex ./build.sh          # yandex image  → ceki/provider:yandex
-CEKI_BROWSER_FLAVOR=pseudo-yandex ./build.sh   # pseudo-yandex → ceki/provider:pseudo-yandex
+CEKI_BROWSER_FLAVOR=pseudo-yandex ./build.sh   # pseudo-yandex → iwedmak/provider:pseudo-yandex
 ```
 
-This produces the image locally. The published images (all three flavors) are
-built from tagged releases by `.github/workflows/docker-publish.yml`.
+This produces the image locally. The published images (chromium and
+pseudo-yandex) are built from tagged releases by
+`.github/workflows/docker-publish.yml`.
 
 ## Notes
 
@@ -178,5 +178,4 @@ built from tagged releases by `.github/workflows/docker-publish.yml`.
 - The token is bound to the specific browser/schedule it was issued for; it
   cannot be reused for another.
 - Unbranded Chromium trusts the Russian Trusted CA on top of its own root store
-  so RU bank / government sites connect without certificate errors. The yandex
-  flavor ships that CA natively.
+  so RU bank / government sites connect without certificate errors.
