@@ -12,7 +12,11 @@ requires-python = ">=3.10"
 authors = [{name = "Ceki.me", email = "hello@ceki.me"}]
 keywords = ["browser", "provider", "ceki", "docker", "automation"]
 dependencies = [
-    "ceki-sdk==2.36.1",
+    # Rent with a multi-rent slot (`rent(..., slot=)`) landed in ceki-sdk 2.39.4.
+    # The 2.36.1 pin predated it, so tests/test_session_slot.py failed with
+    # "Client.rent() got an unexpected keyword argument 'slot'" even though the
+    # provider code itself needed nothing new.
+    "ceki-sdk>=2.39.4,<3",
     "playwright>=1.40",
     "websockets>=12",
 ]
