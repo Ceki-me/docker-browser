@@ -1,4 +1,5 @@
 # Pinned for the docker image (see pyproject.toml for the package metadata).
-ceki-sdk==2.36.1
+# 2.39.4 is the first release with multi-rent slots — rent(..., slot=).
+ceki-sdk>=2.39.4,<3
 playwright>=1.40
 websockets>=12
