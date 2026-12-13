@@ -249,6 +249,16 @@ class DaemonConfig:
             os.environ.get("CEKI_DAEMON_RELAY_IDLE_TIMEOUT", "90")
         )
     )
+    # How long a READY instance may go without any sign of life before the
+    # abandoned-instance reaper destroys it. A live rent touches the instance
+    # constantly (relay frames, CDP from the renter, presence-WS frames); only
+    # an instance the relay walked away from stays silent. See
+    # SpawnManager.reap_abandoned.
+    abandon_timeout: float = field(
+        default_factory=lambda: float(
+            os.environ.get("CEKI_DAEMON_ABANDON_TIMEOUT", "900")
+        )
+    )
 
     @property
     def relay_url(self) -> str:
@@ -543,6 +553,19 @@ class Instance:
     ready: bool = False
     profile_mode: str | None = None  # 'main' | 'incognito' (None → incognito semantics)
     created_at: float = field(default_factory=time.time)
+    # Monotonic ts of the last sign of life for this rent (spawn, a relay frame
+    # routed to it, or an extension message on the presence-WS). The abandoned-
+    # instance reaper uses it to tell "in use" from "leaked": a rent whose relay
+    # went away (no session_ended ever arrives) keeps a live Chrome + a CDP/
+    # display slot forever otherwise — prod 43664 leaked two of them this way.
+    last_activity: float = field(default_factory=time.monotonic)
+    # Set once _spawn_and_handshake() returned successfully. ``ready`` is NOT
+    # usable for this: match_ws() flips it as soon as the extension's presence
+    # socket arrives, which can happen while the two-launch Chrome is still
+    # being spawned. The abandoned-instance reaper must never touch an instance
+    # that is still handshaking (its 5s CDP retries look like "no activity"),
+    # so it gates on this flag instead.
+    handshake_done: bool = False
     # Fallback CDP target (offscreen page) for storage seed when the SW route
     # is sticky-500 on branded builds (Yandex).
     offscreen_ws_fallback: str | None = None
@@ -685,6 +708,76 @@ class SpawnManager:
         with self._lock:
             return dict(self._instances)
 
+    # -- abandoned-instance reaper ---------------------------------------------
+
+    @staticmethod
+    def _abandon_timeout_s() -> float:
+        """How long a ready instance may go without any sign of life.
+
+        A healthy rent has continuous traffic: the relay pings it, the renter
+        sends CDP/navigate/screenshot, the extension answers. When the relay
+        forgets the session (backend reaper / restart / lost close frame) none
+        of that happens and no ``session_ended`` ever arrives — the instance
+        then lives forever, holding a Chrome, a CDP port and a display, and
+        starving the next rent. Prod 43664 leaked two instances exactly this
+        way (sessions 19498 and 20754, up for days).
+
+        Default 15 min: comfortably longer than an idle-but-live rent (relay
+        pings every 30s, so even a rented-but-silent browser touches the
+        instance via the presence-WS heartbeat far more often than this), and
+        short enough that a leaked instance stops starving the pool.
+        """
+        return float(os.environ.get("CEKI_DAEMON_ABANDON_TIMEOUT", "900"))
+
+    def _abandon_timeout(self) -> float:
+        """Effective abandon timeout: the config value captured at startup.
+
+        Read from ``cfg`` (not the live env) so a test/operator override set
+        before the daemon was constructed is honoured and cannot flip midway
+        through a run.
+        """
+        return float(getattr(self.cfg, "abandon_timeout", 0) or self._abandon_timeout_s())
+
+    def touch(self, session_id: str) -> None:
+        """Mark an instance as still in use (relay frame / extension frame)."""
+        with self._lock:
+            inst = self._instances.get(session_id)
+            if inst is not None:
+                inst.last_activity = time.monotonic()
+
+    def reap_abandoned(self, now: float | None = None) -> list[str]:
+        """Destroy ready instances that have shown no sign of life for too long.
+
+        Guards against the leak described in ``_abandon_timeout_s``: the
+        extension is connected (``ready`` is True), so ``_spawn_watchdog``
+        never considers them — and nothing else ever calls ``destroy()``
+        because the relay already forgot the session id.
+
+        Only ``ready`` instances are candidates: a spawning one is handled by
+        the connect watchdog, which has its own (shorter) timeout.
+        """
+        now = time.monotonic() if now is None else now
+        timeout = self._abandon_timeout()
+        victims: list[str] = []
+        with self._lock:
+            for sid, inst in list(self._instances.items()):
+                # Leave both spawning AND still-handshaking instances to the
+                # connect watchdog: their CDP retries are not "activity" but
+                # they are also not abandoned.
+                if not inst.ready or not inst.handshake_done:
+                    continue
+                idle_for = now - inst.last_activity
+                if idle_for >= timeout:
+                    victims.append(sid)
+                    log.warning(
+                        "reaper: session %s abandoned (no activity for %.0fs >= %.0fs) "
+                        "— destroying leaked instance on cdp=%s display=:%s",
+                        sid, idle_for, timeout, inst.cdp_port, inst.display,
+                    )
+        for sid in victims:
+            self.destroy(sid, "abandoned")
+        return victims
+
     def _prune_recently_ended(self, now: float | None = None) -> None:
         """Drop gone-ended marks older than the double-match guard window.
 
@@ -776,13 +869,19 @@ class SpawnManager:
             # Starting all N at the same instant spikes host RAM/CPU/SHM and
             # reliably wedges one of the Chromes (its extension never reaches
             # the presence-WS, watchdog reaps it → B9 1-of-3 loss even with the
-            # ext-dir and re-delivery fixes). Slot the spawns ~2s apart: still
-            # race-free (every session gets handshake+CDP), but the boot burst
-            # is spread so the host stays responsive.
+            # ext-dir and re-delivery fixes).
+            #
+            # MEASURED (2026-12-11, 3 concurrent Chromes, 6 rounds per point):
+            # concurrent start -> 6/6 rounds lost a renderer (SIGTRAP in the
+            # extension process during the CDP handshake), 3s -> 1/6, 4s -> 1/6,
+            # 5s -> 1/6, 6s -> 0/6, 8s -> 0/6. The knob used to be 2s, which is
+            # inside the lossy band. /dev/shm size (64..256MB), the extension
+            # dir and HOME/crashpad isolation all made no difference — it is a
+            # startup RACE between instances, not a resource shortage.
             self._boot_slot += 1
             boot_no = self._boot_slot
 
-        stagger = int(os.environ.get("CEKI_DAEMON_BOOT_STAGGER_S", "2"))
+        stagger = int(os.environ.get("CEKI_DAEMON_BOOT_STAGGER_S", "6"))
         if self.cfg.max_sessions > 1 and boot_no > 1 and stagger > 0:
             delay = (boot_no - 1) * stagger
             log.info("ensure[%s]: boot stagger %ds (slot %d)", session_id, delay, boot_no)
@@ -796,11 +895,24 @@ class SpawnManager:
             log.exception("session %s spawn failed: %s", session_id, exc)
             self.destroy(session_id, "crashed")
             return None
+        # Spawn + handshake finished: from here on the instance is a real,
+        # usable rent and the abandoned-instance reaper may judge it by its
+        # activity clock.
+        with self._lock:
+            inst.handshake_done = True
+            inst.last_activity = time.monotonic()
         return inst
 
     def destroy(self, session_id: str, reason: str) -> None:
         with self._lock:
             inst = self._instances.pop(session_id, None)
+            # Back to idle: drop the boot-stagger slot so the next rent does not
+            # inherit an ever-larger spawn delay. ensure() also does this, but
+            # doing it here keeps the invariant true the moment the provider
+            # actually goes idle (e.g. right after the abandoned-instance
+            # reaper swept a leaked rent).
+            if not self._instances:
+                self._boot_slot = 0
         # Remember the end so a relay double-match (resume within the
         # post-close window) does not re-spawn an orphan pair. Prune old
         # entries opportunistically to keep the map bounded.
@@ -1225,6 +1337,16 @@ class SpawnManager:
         # terminate install-phase Chrome cleanly before Preferences edit
         self._kill_proc_group(proc1.pid)
         self._wait_exit(proc1.pid)
+        # The run-phase launch below reuses this same --remote-debugging-port.
+        # Wait until the OS actually released it, otherwise the run-phase Chrome
+        # starts with no CDP listener at all and every probe answers
+        # ECONNREFUSED (looks exactly like a wedged browser).
+        if not self._wait_port_free(inst.cdp_port, timeout=10.0):
+            log.warning(
+                "launch[%s]: cdp port %s still busy after install-phase kill — "
+                "run-phase Chrome may fail to bind",
+                inst.session_id, inst.cdp_port,
+            )
         inst.chrome_pid = None
         if not ext_id:
             self._kill_proc_group(xvfb.pid)
@@ -1303,6 +1425,15 @@ class SpawnManager:
             if inst.xvfb_pid and _pid_alive(inst.xvfb_pid):
                 self._kill_proc_group(inst.xvfb_pid)
                 self._wait_exit(inst.xvfb_pid)
+            # Same-port relaunch: do not start until the CDP socket is really
+            # free, or the fresh Chrome comes up without a debug port and the
+            # retry dies exactly like the attempt it was meant to replace.
+            if not self._wait_port_free(inst.cdp_port, timeout=10.0):
+                log.warning(
+                    "handshake[%s]: cdp port %s still busy after kill — "
+                    "relaunched Chrome may fail to bind",
+                    inst.session_id, inst.cdp_port,
+                )
             xvfb2 = self._launch_xvfb(inst)
             inst.xvfb_pid = xvfb2.pid
             proc2 = self._launch_chrome(inst, chrome_args)
@@ -1848,6 +1979,56 @@ class SpawnManager:
                 return
             time.sleep(0.5)
 
+    @staticmethod
+    def _port_free(port: int) -> bool:
+        """True when nothing is bound/listening on 127.0.0.1:port.
+
+        Process death is NOT enough: after a kill the CDP socket can sit in
+        TIME_WAIT (or a lingering child can still hold it), and the next Chrome
+        then starts, fails to bind its --remote-debugging-port and answers
+        ECONNREFUSED — exactly the failure the respawn was meant to fix.
+        """
+        # 1) anyone LISTENing on it?
+        try:
+            rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+        except OSError:
+            rows = []
+        for row in rows:
+            f = row.split()
+            if len(f) < 4 or f[3] != "0A":  # 0A = TCP_LISTEN
+                continue
+            try:
+                if int(f[1].split(":")[1], 16) == port:
+                    return False
+            except (IndexError, ValueError):
+                continue
+        # 2) can we actually bind it?
+        import socket as _socket
+        s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        try:
+            s.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+        finally:
+            s.close()
+
+    def _wait_port_free(self, port: int, timeout: float = 10.0) -> bool:
+        """Block until ``port`` can be bound again (or ``timeout`` elapses).
+
+        Used after killing a Chrome before relaunching on the same CDP port.
+        Returns True when the port became free, False on timeout (caller should
+        then prefer a different port from the pool instead of relaunching into
+        a guaranteed bind failure).
+        """
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._port_free(port):
+                return True
+            time.sleep(0.2)
+        return self._port_free(port)
+
     # -- startup sweep ------------------------------------------------------------
 
     def startup_sweep(self) -> None:
@@ -2018,6 +2199,9 @@ class ProviderWsClient:
         await self._deliver(session_id, msg)
 
     async def _deliver(self, session_id: str, msg: dict) -> None:
+        # Any relay frame for this sid proves the rent is alive — keep it out of
+        # the abandoned-instance reaper's reach.
+        self.spawner.touch(session_id)
         inst = self.spawner.active().get(session_id)
         if inst is None:
             log.warning(
@@ -2288,6 +2472,12 @@ class LocalWsServer:
             await ws.close()
             return
         log.info("local-ws: extension connected for session %s (query sid=%s)", inst.session_id, session_id)
+        # The extension's offscreen document pings every 30s (ws-heartbeat.ts)
+        # and only a live rent has one connected at all, so ANY frame on this
+        # socket counts as activity for the abandoned-instance reaper. Mark the
+        # bind itself too: the first frame may be up to 30s away and an
+        # instance must not be judged abandoned in between.
+        self.spawner.touch(inst.session_id)
         # Flush any relay messages buffered while the instance was spawning.
         # CRITICAL ordering: the extension only creates the rental window when
         # it has a `match` (sets _pendingSession). A CDP/navigate that arrives
@@ -2310,6 +2500,9 @@ class LocalWsServer:
                 break
         try:
             async for raw in ws:
+                # Any frame from the extension proves the rent is alive — keep
+                # this instance out of the abandoned-instance reaper.
+                self.spawner.touch(inst.session_id)
                 try:
                     msg = json.loads(raw)
                 except Exception:
@@ -2443,6 +2636,14 @@ class Daemon:
                         session_id, age,
                     )
                     await asyncio.to_thread(self.spawner.destroy, session_id, "crashed")
+            # Second pass: READY instances the relay walked away from. The block
+            # above only sees instances that never connected; a rent that
+            # connected and was then forgotten by the relay (no session_ended
+            # ever arrives) is invisible to it and leaks its Chrome + CDP port
+            # + display forever (prod 43664: sessions 19498/20754). The reaper
+            # destroys those once they have been silent past the abandon
+            # timeout.
+            await asyncio.to_thread(self.spawner.reap_abandoned)
 
     def run(self) -> int:
         try:
