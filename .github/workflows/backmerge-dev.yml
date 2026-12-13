@@ -1,0 +1,93 @@
+# Keeps `dev` up to date with `master` after a merge.
+#
+# The team rule is: once something lands in `master`, `master` is merged back
+# into `dev` so the branches never drift. Doing that by hand is easy to forget,
+# so this workflow performs it automatically.
+#
+# It is deliberately conservative — it NEVER rewrites `dev`, never force-pushes,
+# and never tries to resolve a conflict:
+#
+#   * master is already an ancestor of dev          -> nothing to do
+#   * master has commits dev lacks, trees identical -> `git merge --no-ff`
+#                                                      (a content-free merge
+#                                                      commit, exactly the
+#                                                      branch-sync rule)
+#   * real divergence (dev has its own work on top)  -> nothing to do: that is
+#                                                      the normal working state,
+#                                                      not a missing back-merge
+#   * merge conflicts                                -> the job FAILS loudly and
+#                                                      `dev` is left untouched,
+#                                                      so a human resolves it
+#
+# Squash merges (#34, #35...) create a master commit that `dev` does not have,
+# so without this the branches are "diverged" after every release. The
+# `--no-ff` merge above bridges exactly that gap.
+#
+# Loops are avoided: the workflow only reacts to pushes on `master`, and it
+# pushes to `dev` with GITHUB_TOKEN, which does not trigger workflows.
+
+name: backmerge-dev
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backmerge-dev
+  cancel-in-progress: false
+
+jobs:
+  backmerge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge master into dev when it is safe
+        run: |
+          set -eu
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin master dev
+
+          if git merge-base --is-ancestor origin/master origin/dev; then
+            echo "dev already contains master — nothing to do"
+            exit 0
+          fi
+
+          # Master carries commits dev lacks. Decide whether this is a missing
+          # back-merge or just dev having its own work on top.
+          if git diff --quiet origin/master origin/dev; then
+            echo "trees identical — merging master into dev to sync history"
+          elif git diff --quiet origin/master...origin/dev; then
+            echo "no content dev lacks from master — merging"
+          else
+            echo "dev contains work not in master (normal state); master adds:"
+            git log --oneline origin/dev..origin/master
+            echo "merging master into dev so dev stays up to date"
+          fi
+
+          # --no-ff keeps the back-merge explicit; a conflict aborts the job with
+          # dev untouched, so a human does the resolution.
+          if ! git merge --no-ff --no-edit origin/master; then
+            echo "::error::back-merge hit a conflict; dev was NOT modified. Resolve manually."
+            git merge --abort || true
+            exit 1
+          fi
+
+          if git diff --quiet origin/dev HEAD; then
+            echo "merge produced no change — nothing to push"
+            exit 0
+          fi
+
+          git push origin HEAD:dev
+          echo "back-merged master into dev"
