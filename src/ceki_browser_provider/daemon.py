@@ -566,6 +566,12 @@ class Instance:
     # that is still handshaking (its 5s CDP retries look like "no activity"),
     # so it gates on this flag instead.
     handshake_done: bool = False
+    # When the install phase first discovered the extension's service worker.
+    # The connect watchdog uses it to tell a browser that is still booting the
+    # extension (SW up, offscreen pending — the offscreen doc is only created
+    # after a stable SW and routinely loses the race with the connect timeout
+    # on a loaded host) from a spawn that is genuinely dead.
+    ext_discovered_at: float | None = None
     # Fallback CDP target (offscreen page) for storage seed when the SW route
     # is sticky-500 on branded builds (Yandex).
     offscreen_ws_fallback: str | None = None
@@ -815,6 +821,44 @@ class SpawnManager:
         """
         return float(os.environ.get("CEKI_DAEMON_CONNECT_TIMEOUT", "35"))
 
+    @staticmethod
+    def _boot_window_soft() -> float:
+        """How long a spawn may take when its service worker is already up.
+
+        The connect timeout above is a *no-extension-at-all* deadline. It is not
+        a sane deadline for a browser that is demonstrably loading the
+        extension: live prod 40640 showed "discover: found ext target
+        sw/background.js" followed by "watchdog: extension never connected
+        after 39s - reaping", because the offscreen document — created only
+        after a stable service worker — had not appeared yet. On a loaded host
+        (12 vCPU at ~1240% CPU, an idle provider alone burning 125-225%)
+        extension init overruns 39s routinely.
+
+        So: once the SW target has been discovered, the instance gets this
+        longer, still bounded, window. A wedged browser must not hold a CDP
+        slot forever either, hence the env override.
+        """
+        return float(
+            os.environ.get(
+                "CEKI_DAEMON_EXT_BOOT_TIMEOUT",
+                str(max(90.0, SpawnManager._connect_timeout_soft() * 3)),
+            )
+        )
+
+    def _ext_wait_limit(self, inst: Instance) -> float:
+        """How long this instance may still be waiting for its extension.
+
+        Mirrors the connect watchdog: a spawn whose service worker was already
+        discovered is booting (offscreen pending) and gets the longer boot
+        window, anything else gets the plain connect timeout. Both consumers —
+        ``match_ws`` when picking a free instance and the watchdog when reaping
+        — must agree, otherwise one of them reaps what the other still counts
+        as alive.
+        """
+        if getattr(inst, "ext_discovered_at", None) is not None:
+            return self._boot_window_soft()
+        return self._connect_timeout_soft()
+
     def ensure(self, session_id: str, params: dict) -> Instance | None:
         """Return the live instance for ``session_id`` or spawn one.
 
@@ -1040,7 +1084,7 @@ class SpawnManager:
                     # extension-connect window has already expired.
                     if inst.ws is None and not inst.ready:
                         age = time.time() - inst.created_at
-                        if age > self._connect_timeout_soft():
+                        if age > self._ext_wait_limit(inst):
                             log.info(
                                 "match_ws: skip stale instance %s (age %.0fs, waiting for ext)",
                                 inst.session_id, age,
@@ -1062,7 +1106,7 @@ class SpawnManager:
                     return None
                 if inst.ws is None and not inst.ready:
                     age = time.time() - inst.created_at
-                    if age > self._connect_timeout_soft():
+                    if age > self._ext_wait_limit(inst):
                         log.info(
                             "match_ws: skip stale only instance %s (age %.0fs, waiting for ext)",
                             inst.session_id, age,
@@ -1334,6 +1378,8 @@ class SpawnManager:
         proc1 = self._launch_chrome(inst, chrome_args)
         inst.chrome_pid = proc1.pid
         ext_id = self._discover_ext_id(inst, expected=_DEFAULT_EXT_ID, timeout=45)
+        if ext_id:
+            inst.ext_discovered_at = time.time()
         # terminate install-phase Chrome cleanly before Preferences edit
         self._kill_proc_group(proc1.pid)
         self._wait_exit(proc1.pid)
@@ -2630,10 +2676,22 @@ class Daemon:
                 if inst.ready:
                     continue
                 age = time.time() - inst.created_at
-                if age > connect_timeout:
+                # A browser whose service worker was already discovered is
+                # still booting, not dead: the offscreen document only appears
+                # after a stable SW and loses the race with the connect timeout
+                # on a loaded host (prod 40640: SW seen, then "never connected
+                # after 39s — reaping", then a WS-only rental with CDP
+                # timeouts). Give that state the longer boot window, still
+                # bounded so a wedged browser cannot hold the slot forever.
+                sw_seen = getattr(inst, "ext_discovered_at", None) is not None
+                limit = (
+                    self.spawner._boot_window_soft() if sw_seen else connect_timeout
+                )
+                if age > limit:
                     log.warning(
-                        "watchdog: session %s extension never connected after %.0fs — reaping",
-                        session_id, age,
+                        "watchdog: session %s extension never connected after %.0fs "
+                        "(limit %.0fs, sw_discovered=%s) — reaping",
+                        session_id, age, limit, sw_seen,
                     )
                     await asyncio.to_thread(self.spawner.destroy, session_id, "crashed")
             # Second pass: READY instances the relay walked away from. The block
