@@ -20,13 +20,19 @@ This script reproduces the renter scenario end to end:
   6. Page.stopScreencast → frames must stop.
 
 It does NOT require P2P to be broken: on a P2P session frames arrive on the
-ceki-capture DC instead. Pass FORCE_WS=1 (sets CEKI_FORCE_WS=1 in the page)
-to exercise the WS-only path deterministically.
+ceki-capture DC instead. Pass WS_ONLY=1 to exercise the WS-only path
+deterministically — it disables P2P on the client (`client._p2pEnabled =
+false`). FORCE_WS is a no-op in the browser bundle: the SDK reads
+`process.env.CEKI_FORCE_WS` and the browser has no `process`.
+
+CEKI_API_URL is the API ORIGIN, not the API path — the SDK appends
+`/api/ice-servers` itself, so `https://host/api` would call
+`/api/api/ice-servers` (404 → STUN-only → P2P never opens).
 
 Run:
-  USER_TOKEN=... CEKI_API_URL=https://api.example.com/api \
+  USER_TOKEN=... CEKI_API_URL=https://api.example.com \
   CEKI_RELAY_URL=wss://relay.example.com/ws/agent BROWSER_ID=12345 \
-  FORCE_WS=1 python3 scripts/e2e-ws-screencast-fallback.py
+  WS_ONLY=1 python3 scripts/e2e-ws-screencast-fallback.py
 """
 import asyncio
 import json
@@ -51,6 +57,12 @@ BROWSER_ID = int(env("BROWSER_ID", "48475"))
 SDK = env("CEKI_SDK_DIST", "../../js-sdk/dist/browser.js")
 FORCE_WS = env("FORCE_WS", "") in ("1", "true", "yes")
 WS_ONLY = env("WS_ONLY", "") in ("1", "true", "yes")
+if FORCE_WS and not WS_ONLY:
+    # CEKI_FORCE_WS is read from process.env, which does not exist in the
+    # browser bundle — the flag never did anything there. WS_ONLY is the one
+    # that actually disables P2P; treat the old name as an alias.
+    print("[warn] FORCE_WS has no effect in the browser bundle — use WS_ONLY=1")
+    WS_ONLY = True
 CAPTURE_MS = int(env("CAPTURE_MS", "8000"))
 HEADED = env("HEADED", "") != ""
 
@@ -64,7 +76,6 @@ if not TOKEN or not API or not RELAY:
 PAGE_SCRIPT = r"""
 (async () => {
   const out = { frames: [], dcFrames: [], rawFrames: 0, wsTypes: {}, errors: [] };
-  if (__FORCE_WS__) { try { window.CEKI_FORCE_WS = '1'; } catch (e) {} }
 
   const token = __TOKEN__;
   const t0 = Date.now();
@@ -239,7 +250,6 @@ async def main() -> int:
             .replace("__RELAY__", json.dumps(RELAY))
             .replace("__BROWSER_ID__", str(BROWSER_ID))
             .replace("__CAPTURE_MS__", str(CAPTURE_MS))
-            .replace("__FORCE_WS__", "true" if FORCE_WS else "false")
             .replace("__WS_ONLY__", "true" if WS_ONLY else "false")
         )
         res = await asyncio.wait_for(page.evaluate(f"() => {src}"), timeout=CAPTURE_MS + 240)
