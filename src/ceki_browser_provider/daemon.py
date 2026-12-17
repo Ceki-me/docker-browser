@@ -1721,8 +1721,17 @@ class SpawnManager:
         # HTTP 500 (stale/racing target); re-listing /json/list usually yields
         # a working websocketDebuggerUrl. Doing this here (not inside
         # _cdp_eval) keeps every other CDP eval predictable.
+        #
+        # Fast-fail: when the SW renderer has crashed (Chromium CHECK, SIGTRAP
+        # on a cold start racing the extension's own card write), the target
+        # answers HTTP 500 forever — _find_target_ws() then returns None. The
+        # old code kept hammering the dead URL for the whole 35s connect
+        # window; by the time the relaunch ran the relay had already ended the
+        # session. Two unresolved rounds (~10s) mean "dead, not slow": bail out
+        # so the relaunch guard (5b) spawns a fresh Chrome right away.
         max_sets = 4
         tried_fallback = False
+        unresolved = 0
         for attempt in range(max_sets):
             try:
                 result = self._cdp_eval(sw_ws, expr)
@@ -1741,12 +1750,26 @@ class SpawnManager:
                 if refreshed and refreshed != sw_ws:
                     log.info("handshake: SW target changed %s -> %s", sw_ws, refreshed)
                     sw_ws = refreshed
-                elif not tried_fallback and getattr(inst, "offscreen_ws_fallback", None):
+                    unresolved = 0
+                elif (not tried_fallback
+                      and getattr(inst, "offscreen_ws_fallback", None)
+                      and inst.offscreen_ws_fallback != sw_ws):
                     # SW route is sticky-500 (Yandex): try the offscreen page
-                    # target as the storage.set channel instead.
+                    # target as the storage.set channel instead. Only when it
+                    # is a DIFFERENT target — the old code "switched" to the
+                    # same dead SW url and logged a misleading sticky-fail.
                     log.info("handshake: SW target sticky-fail — switching to offscreen target")
                     sw_ws = inst.offscreen_ws_fallback
                     tried_fallback = True
+                    unresolved = 0
+                elif refreshed is None:
+                    unresolved += 1
+                    if unresolved >= 2:
+                        log.warning(
+                            "handshake[%s]: CDP target not connectable — aborting handshake for relaunch",
+                            inst.session_id,
+                        )
+                        return
                 time.sleep(1.0)
         self._retry_token_after_offscreen(inst, sw_ws, payload)
 
@@ -1766,6 +1789,7 @@ class SpawnManager:
         # 1. Ensure the token/config is set (idempotent — re-set refreshes the
         #    storage.onChanged trigger without tearing the SW down).
         re_set = 0
+        dead_rounds = 0
         while time.time() < deadline:
             # If presence already connected, done.
             ws = getattr(inst, "ws", None)
@@ -1785,8 +1809,22 @@ class SpawnManager:
                     "chrome.storage.local.set(" + json.dumps(payload) + ")",
                 )
                 re_set += 1
+                dead_rounds = 0
             except Exception as exc:
                 log.warning("handshake: token set (round %d) failed: %s", re_set, exc)
+                # No connectable target AND the channel we still hold fails too:
+                # the extension renderer is gone (crashed SW → HTTP 500 forever).
+                # Stop hammering and let the relaunch guard spawn a fresh Chrome
+                # instead of waiting out the whole 35s connect window (the relay
+                # ends the session before that).
+                if found is None:
+                    dead_rounds += 1
+                    if dead_rounds >= 2:
+                        log.warning(
+                            "handshake[%s]: token channel dead — aborting wait for relaunch",
+                            inst.session_id,
+                        )
+                        return
                 time.sleep(1.0)
                 continue
             # 2. Give the SW a beat to create the offscreen document (which

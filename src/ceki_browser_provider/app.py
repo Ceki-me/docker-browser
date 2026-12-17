@@ -290,9 +290,27 @@ async (args) => {
       return result;
     }
     const browser = await resp.json();
+    // Trim the card before persisting it — same contract as the extension's
+    // slimBrowserCard (src/sw/ports.ts). `safe_domains.patterns[].covers`
+    // (an expanded host list, ~44 entries each) and `description` are ~90% of
+    // the payload and nothing reads them; one large storage.local.set of the
+    // full card has been seen to kill the extension renderer.
+    const slimCard = (() => {
+      const patterns = browser && browser.safe_domains && browser.safe_domains.patterns;
+      if (!Array.isArray(patterns)) return browser;
+      const slimPatterns = patterns.map((p) => {
+        if (!p || typeof p !== 'object') return p;
+        const out = { id: p.id, regex: p.regex };
+        if (p.category !== undefined) out.category = p.category;
+        return out;
+      });
+      return Object.assign({}, browser, {
+        safe_domains: Object.assign({}, browser.safe_domains, { patterns: slimPatterns }),
+      });
+    })();
     await chrome.storage.local.set({
       sanctum_token: args.token,
-      ceki_browser: browser,
+      ceki_browser: slimCard,
       paired_at: Date.now(),
       incognito_available: true,
       auto_accept: true,
