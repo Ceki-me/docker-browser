@@ -1,8 +1,11 @@
-# Publishes the provider image when a GitHub Release is published.
+# Publishes the provider images.
 #
-# This workflow is intentionally NOT triggered on push — it only runs on
-# `release: published` (or manually via workflow_dispatch for a lean
-# republish), so a plain push/PR never publishes the image.
+# Triggers:
+#   - push to master: republish the floating tags (`:latest`, `:pseudo-yandex`)
+#     so every merged change reaches Docker Hub / GHCR without a release;
+#   - release published: additionally publish immutable `:<tag>` /
+#     `:<tag>-pseudo-yandex` tags;
+#   - workflow_dispatch: manual lean republish.
 #
 # Primary target: GitHub Container Registry (GHCR) attached to this repo
 # (ghcr.io/ceki-me/docker-browser). GHCR needs no secrets — the workflow's
@@ -19,6 +22,8 @@
 name: docker-publish
 
 on:
+  push:
+    branches: [master]
   release:
     types: [published]
   workflow_dispatch:
@@ -89,9 +94,10 @@ jobs:
           # (yandex flavor is intentionally NOT published — the corporate build
           # has been broken/unsupported: Dockerfile.yandex is kept for local
           # builds only.)
-          # The flavor tags are always pushed; the release tag (and Hub tags)
-          # only exist on a real Release — on workflow_dispatch there is no
-          # tag_name.
+          # The flavor tags (:latest / :pseudo-yandex) are always pushed — on
+          # push to master, on a release and on manual dispatch. The release
+          # tag exists only on a real Release (workflow_dispatch has no
+          # tag_name); the short-SHA tag exists on every build.
           HUB="${{ steps.hubcheck.outputs.enabled }}"
           write_set() { # $1 = flavor suffix ("", -pseudo-yandex)
             local suffix="$1"
@@ -117,6 +123,11 @@ jobs:
                 if [ "$HUB" = "1" ]; then
                   echo "iwedmak/provider:${{ github.event.release.tag_name }}${suffix}"
                 fi
+              fi
+              # Traceability: every build is also tagged with its short SHA.
+              echo "ghcr.io/ceki-me/docker-browser:sha-${GITHUB_SHA::7}${suffix}"
+              if [ "$HUB" = "1" ]; then
+                echo "iwedmak/provider:sha-${GITHUB_SHA::7}${suffix}"
               fi
             } > "/tmp/tags${file_suffix}"
           }
