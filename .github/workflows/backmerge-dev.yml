@@ -64,28 +64,27 @@ jobs:
             exit 0
           fi
 
-          # Master carries commits dev lacks. Decide whether this is a missing
-          # back-merge or just dev having its own work on top.
-          if git diff --quiet origin/master origin/dev; then
-            echo "trees identical — merging master into dev to sync history"
-          elif git diff --quiet origin/master...origin/dev; then
-            echo "no content dev lacks from master — merging"
-          else
-            echo "dev contains work not in master (normal state); master adds:"
-            git log --oneline origin/dev..origin/master
-            echo "merging master into dev so dev stays up to date"
-          fi
+          echo "master is ahead of dev; dev is missing:"
+          git log --oneline origin/dev..origin/master
 
-          # --no-ff keeps the back-merge explicit; a conflict aborts the job with
-          # dev untouched, so a human does the resolution.
+          # Merge origin/master explicitly. Merging the LOCAL branch name (which
+          # actions/checkout updated to the CI ref, not dev) produces a no-op and
+          # silently loses the back-merge.
+          #
+          # --no-ff keeps the back-merge explicit. A conflict aborts the job with
+          # dev untouched, so a human resolves it.
           if ! git merge --no-ff --no-edit origin/master; then
             echo "::error::back-merge hit a conflict; dev was NOT modified. Resolve manually."
             git merge --abort || true
             exit 1
           fi
+          echo "merged; HEAD now $(git rev-parse --short HEAD)"
 
-          if git diff --quiet origin/dev HEAD; then
-            echo "merge produced no change — nothing to push"
+          # Compare HISTORY, not the worktree: a content-free merge leaves the
+          # tree identical to origin/dev, so `git diff --quiet origin/dev HEAD`
+          # would incorrectly report "nothing to push" and drop the merge commit.
+          if git merge-base --is-ancestor HEAD origin/dev; then
+            echo "dev already contains this merge — nothing to push"
             exit 0
           fi
 
