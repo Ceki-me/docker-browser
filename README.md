@@ -12,11 +12,17 @@ extension installed, injects your provider token and keeps the browser
   your Ceki dashboard (the "rent out my browser" flow). One token = one
   schedule = one container.
 
+> **Always quote the token.** It looks like `2712|6eEsy…` — the `|` is part of
+> the token. A shell parses an unquoted `|` as a pipe (and an unquoted `<` as
+> input redirection), so `-e CEKI_PROVIDER_TOKEN=2712|6eEsy…` splits the
+> command and the second half fails with `command not found`. Use single
+> quotes: `-e CEKI_PROVIDER_TOKEN='2712|6eEsy…'`.
+
 ## Quick start (single browser, `app` mode)
 
 ```bash
 docker run --rm \
-  -e CEKI_PROVIDER_TOKEN=<your-token> \
+  -e CEKI_PROVIDER_TOKEN='<your-token>' \
   iwedmak/provider
 ```
 
@@ -32,7 +38,7 @@ it or you stop the container (default `app` mode, one browser per provider).
 > compose up --build` fails at the `COPY extension/` step.
 
 ```bash
-export CEKI_PROVIDER_TOKEN=<your-token>
+export CEKI_PROVIDER_TOKEN='<your-token>'
 ./build.sh                          # stage the extension dist first (required)
 docker compose up -d --build
 docker compose logs -f provider
@@ -58,7 +64,7 @@ pip install ceki-sdk      # Python — https://github.com/Ceki-me/python-sdk
 Start a provider:
 
 ```bash
-export CEKI_PROVIDER_TOKEN=<your-token>
+export CEKI_PROVIDER_TOKEN='<your-token>'
 
 ceki provider run --daemon --max-sessions 3
 ceki provider run --env-file ~/.ceki/p1.env        # keep settings in a file
@@ -113,7 +119,7 @@ one shared browser.
 
 ```bash
 docker run --rm \
-  -e CEKI_PROVIDER_TOKEN=<your-token> \
+  -e CEKI_PROVIDER_TOKEN='<your-token>' \
   -e CEKI_PROVIDER_SCHEDULE_ID=<schedule-id> \
   -e CEKI_DAEMON=1 \
   iwedmak/provider
