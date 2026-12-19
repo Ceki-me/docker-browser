@@ -39,6 +39,70 @@ docker compose logs -f provider
 docker compose stop provider
 ```
 
+## The easy way: `ceki provider` (SDK)
+
+You don't have to drive `docker run` by hand. Both Ceki SDKs ship a
+`ceki provider` CLI that pulls the published image (`iwedmak/provider:latest`,
+falling back to `ghcr.io/ceki-me/docker-browser:latest`), starts it
+**detached**, and remembers the instance so it can be recreated later with the
+same settings.
+
+Install the CLI:
+
+```bash
+npm i -g @ceki/sdk        # JS/TS — https://github.com/Ceki-me/js-sdk
+# or
+pip install ceki-sdk      # Python — https://github.com/Ceki-me/python-sdk
+```
+
+Start a provider:
+
+```bash
+export CEKI_PROVIDER_TOKEN=<your-token>
+
+ceki provider run --daemon --max-sessions 3
+ceki provider run --env-file ~/.ceki/p1.env        # keep settings in a file
+ceki provider run --proxy http://user:pass@host:port
+ceki provider run --source build --build-dir ~/docker-browser   # local dev build
+```
+
+Manage instances:
+
+```bash
+ceki provider ls                  # registered instances, running or not
+ceki provider logs <name> --tail 100
+ceki provider down <name>         # or --all
+```
+
+What you get over raw `docker run`:
+
+- **Persistent registry** — every instance is recorded in
+  `~/.ceki/providers.json` (mode 0600): absolute env-file path, `--env`
+  overrides, proxy, daemon flags. Nothing is lost when the container is
+  recreated.
+- **Autoupdater** — the SDK installs a host service (`ceki-autoupdater.service`,
+  systemd, 15-minute tick) that:
+  - compares each provider tag's digest with the running container, pulls and
+    recreates the container with the saved parameters when the image moves;
+  - defers while the provider has active rentals, waits up to 300 s for it to
+    come back **online**, rolls back and reports to the user if it doesn't;
+  - skips a digest that failed 3 times until the tag moves; never restarts a
+    provider you stopped;
+  - also upgrades the SDK package itself when a newer version is published and
+    no session is live.
+
+  Commands: `ceki autoupdater status|install|uninstall|run|logs`,
+  `ceki update [--check]`. Set `CEKI_AUTOUPDATER_DISABLE=1` to turn it off.
+- **Multi-instance daemon mode** — `--daemon --max-sessions N` sets
+  `CEKI_DAEMON=1` and the daemon knobs (`--daemon-port`, `--cdp-start`,
+  `--display-start`, `--persist`, `--storage-key`) for you.
+- **Both SDKs, same flags** — `@ceki/sdk` (npm) and `ceki-sdk` (PyPI) expose
+  the same `ceki provider …` interface.
+
+The manual `docker run`, `docker compose` and `./build.sh` flows below stay
+fully supported — the SDK only wraps this image, it does not reimplement the
+provider.
+
 ## Daemon mode (recommended, multi-session)
 
 Set `CEKI_DAEMON=1` to run the **provider daemon**: one long-lived provider-WS
