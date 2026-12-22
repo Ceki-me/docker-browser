@@ -370,19 +370,27 @@ def test_early_return_after_destroy_reaps_spawned_pair(tmp_path):
 # ---------------------------------------------------------------------------
 
 class FakeRelay:
-    def __init__(self):
+    def __init__(self, pings_per_conn: list[dict] | None = None):
         self.connections = 0
         self.welcomes: list[dict] = []
         self._server = None
         self.port = None
+        # Optional scripted pings sent right after each welcome, one entry per
+        # connection (e.g. new-format ping on conn 1, legacy on conn 2).
+        self.pings_per_conn = pings_per_conn or []
 
     async def handler(self, ws):
         self.connections += 1
+        conn = self.connections
         try:
             async for raw in ws:
                 msg = json.loads(raw)
                 if msg.get("type") == "welcome":
                     self.welcomes.append(msg)
+                    if conn <= len(self.pings_per_conn):
+                        ping = self.pings_per_conn[conn - 1]
+                        if ping is not None:
+                            await ws.send(json.dumps(ping))
         except websockets.exceptions.ConnectionClosed:
             pass
 
@@ -549,6 +557,73 @@ async def test_legacy_relay_extension_heartbeat_keeps_idle_rent_alive(tmp_path):
             await handler_task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+async def test_relay_capability_resets_on_reconnect(tmp_path):
+    """Relay downgrade within one daemon lifetime must not stay on the new path.
+
+    The flag turns on once a ping carries `active_sessions`. If the relay then
+    goes back to an older binary (legacy ping, no active_sessions), a latched
+    True would make the daemon ignore both relay and extension pings → idle
+    rents reaped at the abandon timeout. run() resets the flag on every
+    reconnect so the next connection re-detects the relay.
+    """
+    relay = FakeRelay(pings_per_conn=[
+        {"type": "ping", "ts": 1, "active_sessions": []},  # new relay
+        {"type": "ping", "ts": 2},                          # legacy after reconnect
+    ])
+    await relay.start()
+    cfg = make_cfg(tmp_path, max_sessions=3, abandon_timeout="60")
+    cfg.relay_idle_timeout = 60.0
+    try:
+        with patch.dict(os.environ, {"CEKI_WS_URL": f"ws://127.0.0.1:{relay.port}/ws/provider"},
+                        clear=False):
+            spawner = SpawnManager(cfg)
+            inst = seed_ready(spawner, "idle-1", idle_for=600)
+            router = MagicMock()
+            router.active_session_id.return_value = "idle-1"
+            client = ProviderWsClient(cfg, spawner, router)
+            client._reconnect_delay = 0.05
+            task = asyncio.create_task(client.run())
+            try:
+                for _ in range(300):
+                    if spawner._relay_lists_sessions and relay.connections == 1:
+                        break
+                    await asyncio.sleep(0.01)
+                assert spawner._relay_lists_sessions, "new-format ping must enable the flag"
+
+                # Force a reconnect: the next connection is a legacy relay.
+                client.ws.transport.abort()
+                for _ in range(400):
+                    if relay.connections >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                assert relay.connections >= 2, "client did not reconnect"
+                for _ in range(300):
+                    if not spawner._relay_lists_sessions:
+                        break
+                    await asyncio.sleep(0.01)
+
+                assert spawner._relay_lists_sessions is False, (
+                    "flag must reset on reconnect so a legacy relay re-enables the "
+                    "legacy-ping touch"
+                )
+                # legacy ping on the new connection touches the idle instance
+                before = inst.last_activity
+                await client._on_message({"type": "ping"})
+                assert inst.last_activity > before
+                with patch.object(spawner, "_kill_group"):
+                    assert spawner.reap_abandoned() == []
+            finally:
+                client.stop()
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+    finally:
+        await relay.stop()
 
 
 @pytest.mark.asyncio

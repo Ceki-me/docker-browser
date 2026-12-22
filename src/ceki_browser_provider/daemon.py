@@ -2542,6 +2542,13 @@ class ProviderWsClient:
                     self.ws = ws
                     self._conn_started = _time.monotonic()
                     self._last_rx = _time.monotonic()
+                    # Re-probe the relay capability on every reconnect: the
+                    # flag is a latch that turns on once a ping carries
+                    # `active_sessions`. A relay rollback to an older binary
+                    # within the same daemon lifetime would otherwise leave it
+                    # stuck on, so legacy pings would stop touching idle
+                    # instances and the reaper would kill them.
+                    self.spawner._relay_lists_sessions = False
                     log.info("provider-ws: connected %s", self.relay_url)
                     await self.send({
                         "type": "welcome",
