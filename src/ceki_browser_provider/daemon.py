@@ -707,6 +707,13 @@ class SpawnManager:
         self._recently_ended: dict[str, float] = {}
         self._captures: list[Any] = []
         self._captures_stop: list[threading.Event] = []
+        # True once the relay proves it advertises per-session liveness in its
+        # ping (`active_sessions`). Until then the daemon stays on the legacy
+        # contract: a relay ping is proof the rent is alive (an idle rent has
+        # NO other traffic — the extension only heartbeats). Only when the
+        # relay lists sessions can an extension heartbeat be ignored by the
+        # reaper without killing live idle rents (prod 40640 review finding).
+        self._relay_lists_sessions = False
 
     # -- public API (spec-shaped) ----------------------------------------------
 
@@ -2263,7 +2270,13 @@ class ProviderWsClient:
             "locale": g.locale,
         }
 
-    def _reconcile_active_sessions(self, listed: set[str]) -> None:
+    def _touch_ready_sessions(self) -> None:
+        """Legacy-relay compat: the relay ping keeps idle rents alive."""
+        for sid, inst in self.spawner.active().items():
+            if inst.ready and inst.handshake_done:
+                self.spawner.touch(sid)
+
+    async def _reconcile_active_sessions(self, listed: set[str]) -> None:
         """Reap instances the relay no longer lists in its ping.
 
         The relay includes ``active_sessions`` in every ping. An instance that
@@ -2271,8 +2284,14 @@ class ProviderWsClient:
         pings is one the relay forgot (lost ``session_ended``, relay restart,
         backend reaper) — destroy it instead of waiting for the abandon
         timeout. One miss is tolerated so a transient state never kills a rent.
+
+        destroy() runs in a worker thread (asyncio.to_thread), like every other
+        destroy path: _kill_group waits up to 10s for the Chrome grace period,
+        and blocking the event loop here would stall pongs / alive probes and
+        other concurrent rents.
         """
         misses = self._unlisted_misses
+        victims: list[str] = []
         for sid, inst in self.spawner.active().items():
             if sid in listed:
                 misses.pop(sid, None)
@@ -2288,7 +2307,9 @@ class ProviderWsClient:
                     sid, n,
                 )
                 misses.pop(sid, None)
-                self.spawner.destroy(sid, "relay_forgotten")
+                victims.append(sid)
+        for sid in victims:
+            await asyncio.to_thread(self.spawner.destroy, sid, "relay_forgotten")
 
     async def send(self, msg: dict | str) -> None:
         ws = self.ws
@@ -2306,7 +2327,12 @@ class ProviderWsClient:
         if mtype == "ping":
             listed = msg.get("active_sessions")
             if isinstance(listed, list):
-                self._reconcile_active_sessions({str(s) for s in listed})
+                self.spawner._relay_lists_sessions = True
+                await self._reconcile_active_sessions({str(s) for s in listed})
+            elif not self.spawner._relay_lists_sessions:
+                # Legacy relay ping: no per-session list, so the relay's
+                # heartbeat is the only liveness signal an idle rent has.
+                self._touch_ready_sessions()
             await self.send({"type": "pong"})
             return
         if mtype == "provider.alive_probe":
@@ -2665,11 +2691,17 @@ class LocalWsServer:
                 except Exception:
                     continue
                 mtype = msg.get("type")
-                # heartbeat / presence handled locally. A ping is NOT a sign of
-                # life for the reaper: the offscreen doc pings every 30s even
-                # after the relay forgot the session (prod 40640: session 23865
-                # lived 21h on heartbeats alone). Real work below does touch.
+                # heartbeat / presence handled locally. On the NEW relay
+                # (pings carry `active_sessions`, see _reconcile_active_sessions)
+                # a ping is NOT a sign of life: the offscreen doc pings every
+                # 30s even after the relay forgot the session (prod 40640:
+                # session 23865 lived 21h on heartbeats alone). On a LEGACY
+                # relay an idle rent has no other traffic at all, so the ping
+                # must keep counting as activity — otherwise the reaper kills
+                # healthy idle rents until the relay is upgraded.
                 if mtype == "ping":
+                    if not self.spawner._relay_lists_sessions:
+                        self.spawner.touch(inst.session_id)
                     await ws.send(json.dumps({"type": "pong"}))
                     continue
                 # Any other frame from the extension proves the rent is alive —

@@ -317,10 +317,17 @@ async def spawn_and_bind(d: IsoDaemon, session_id: str, keep: list) -> bool:
 
 async def phase_a_leak_by_pings(d: IsoDaemon, keep: list, expect: str) -> None:
     log("--- A: leak via extension heartbeat pings (no session_ended) ---")
+    # New relay behaviour: its pings carry `active_sessions`, which is what
+    # lets the daemon ignore extension heartbeat pings safely. On the pre-fix
+    # build the flag does not exist and the pings keep the instance alive.
+    if hasattr(d.spawner, "_relay_lists_sessions"):
+        d.spawner._relay_lists_sessions = True
     ok = await spawn_and_bind(d, "leak-1", keep)
     check("A0: instance spawned and extension bound", ok)
     if not ok:
         return
+    # If the daemon reaps during the window, the presence dialer must stop so
+    # it does not re-dial a dead session (the real extension would too).
     inst = d.spawner.active()["leak-1"]
     port, disp = inst.cdp_port, inst.display
 
@@ -328,7 +335,18 @@ async def phase_a_leak_by_pings(d: IsoDaemon, keep: list, expect: str) -> None:
         f"{LEAK_PING_EVERY_S:.1f}s for {LEAK_WINDOW_S:.0f}s (relay silent)")
     t0 = time.time()
     while time.time() - t0 < LEAK_WINDOW_S:
+        cur = d.spawner.active().get("leak-1")
+        if cur is None and expect == "green":
+            break
         await asyncio.sleep(1)
+
+    for stop, dialer in list(keep):
+        stop.set()
+        try:
+            await asyncio.wait_for(dialer, timeout=5)
+        except Exception:
+            dialer.cancel()
+    keep.clear()
 
     active = d.spawner.active()
     still = "leak-1" in active
@@ -348,14 +366,6 @@ async def phase_a_leak_by_pings(d: IsoDaemon, keep: list, expect: str) -> None:
           d.spawner._boot_slot == 0, f"_boot_slot={d.spawner._boot_slot}",
           red_expected=True)
 
-    # stop the ping dialer for this session
-    for stop, dialer in list(keep):
-        stop.set()
-        try:
-            await asyncio.wait_for(dialer, timeout=5)
-        except Exception:
-            dialer.cancel()
-    keep.clear()
     if still:
         # clean the leak for the next phases
         await asyncio.to_thread(d.spawner.destroy, "leak-1", "e2e-teardown")
@@ -450,6 +460,60 @@ async def phase_b_reconnect(d: IsoDaemon) -> None:
             if inst.cdp_port not in d.cfg.cdps and len(d.cfg.cdps) < d.cfg.max_sessions:
                 pass
             d.spawner.destroy(sid, "e2e-teardown-b")
+
+
+async def phase_b2_legacy_relay(d: IsoDaemon, keep: list, expect: str) -> None:
+    """Legacy relay (ping without active_sessions): idle rent must stay alive.
+
+    Until the relay MR lands, a ping is the only liveness signal an idle rent
+    has (the extension only heartbeats, and those are no longer counted on the
+    new path). A daemon rolled out ahead of the relay must therefore keep
+    touching ready instances on a plain ping — otherwise every idle rent is
+    killed at the abandon timeout (review finding 1).
+    """
+    log("--- B2: legacy relay ping (no active_sessions) keeps an idle rent alive ---")
+    cfg = make_cfg(session_dir=ISO_SESSION_DIR + "-b2")
+    spawner = SpawnManager(cfg)
+    client = ProviderWsClient(cfg, spawner, Router(spawner))
+    inst = Instance(
+        session_id="legacy-idle",
+        storage_key="legacy-idle",
+        profile_dir=os.path.join(cfg.session_dir, "legacy-idle"),
+        display=cfg.displays.pop(0),
+        cdp_port=cfg.cdps.pop(0),
+        ready=True,
+        handshake_done=True,
+        last_activity=time.monotonic() - (ABANDON_TIMEOUT_S + 5),
+    )
+    inst.ws = object()
+    with spawner._lock:
+        spawner._instances["legacy-idle"] = inst
+        spawner._relay_lists_sessions = False
+
+    before = inst.last_activity
+    await client._on_message({"type": "ping"})
+    touched = inst.last_activity > before
+    with _patch(spawner, "_kill_group", lambda *a, **k: None):
+        reaped = spawner.reap_abandoned()
+    check("B2-1: legacy relay ping refreshes last_activity", touched,
+          f"before={before:.1f} after={inst.last_activity:.1f}", red_expected=True)
+    check("B2-2: idle rent survives the abandon timeout on a legacy relay",
+          "legacy-idle" in spawner.active(), f"reaped={reaped}",
+          red_expected=True)
+
+    # New relay: two pings that omit the instance -> it must be reaped.
+    await client._on_message({"type": "ping", "active_sessions": []})
+    check("B2-3: one miss is tolerated (no premature reap)",
+          "legacy-idle" in spawner.active(), f"active={list(spawner.active())}")
+    await client._on_message({"type": "ping", "active_sessions": []})
+    with _patch(spawner, "_kill_group", lambda *a, **k: None):
+        reaped_new = spawner.reap_abandoned()
+    check("B2-4: after the relay advertises active_sessions, a forgotten idle "
+          "instance is reaped after two misses", "legacy-idle" not in spawner.active(),
+          f"reaped={reaped_new} active={list(spawner.active())}",
+          red_expected=True)
+    for sid in list(spawner.active().keys()):
+        spawner.destroy(sid, "e2e-teardown-b2")
 
 
 def phase_c_stagger_cap() -> None:
@@ -596,6 +660,7 @@ async def run(expect: str) -> int:
     try:
         await phase_a_leak_by_pings(d, keep, expect)
         await phase_b_reconnect(d)
+        await phase_b2_legacy_relay(d, keep, expect)
         phase_c_stagger_cap()
         phase_d_destroy_during_stagger()
     finally:

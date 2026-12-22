@@ -132,6 +132,9 @@ async def test_extension_heartbeat_ping_does_not_refresh_activity(tmp_path):
     """
     cfg = make_cfg(tmp_path, abandon_timeout="60")
     spawner = SpawnManager(cfg)
+    # New relay behaviour: its pings carry `active_sessions`, which is what
+    # allows the daemon to ignore extension heartbeat pings safely.
+    spawner._relay_lists_sessions = True
     relay = MagicMock()
     relay.send = AsyncMock()
     server = LocalWsServer(cfg, spawner, relay)
@@ -485,13 +488,102 @@ async def test_relay_ping_listing_session_keeps_it_alive(tmp_path):
 
 @pytest.mark.asyncio
 async def test_relay_ping_without_list_field_is_legacy_safe(tmp_path):
-    """Old relay ping has no active_sessions — must not destroy anything."""
-    cfg = make_cfg(tmp_path, max_sessions=3)
+    """Old relay ping has no active_sessions — must not destroy anything.
+
+    Legacy compat: a relay ping (and an extension heartbeat ping) must keep
+    idle rents alive until the relay advertises active_sessions — otherwise
+    rolling out this daemon ahead of the relay would reap healthy idle rents.
+    """
+    cfg = make_cfg(tmp_path, max_sessions=3, abandon_timeout="60")
     spawner = SpawnManager(cfg)
-    seed_ready(spawner, "keep")
+    inst = seed_ready(spawner, "keep", idle_for=600)
     client = ProviderWsClient(cfg, spawner, MagicMock())
 
+    before = inst.last_activity
     for _ in range(3):
         await client._on_message({"type": "ping"})
 
     assert "keep" in spawner.active()
+    assert inst.last_activity > before, (
+        "on a legacy relay the ping is the only liveness signal an idle rent has"
+    )
+    with patch.object(spawner, "_kill_group"):
+        assert spawner.reap_abandoned() == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_relay_extension_heartbeat_keeps_idle_rent_alive(tmp_path):
+    """Before the relay advertises active_sessions, extension pings still count."""
+    cfg = make_cfg(tmp_path, abandon_timeout="60")
+    spawner = SpawnManager(cfg)  # _relay_lists_sessions stays False (legacy)
+    relay = MagicMock()
+    relay.send = AsyncMock()
+    server = LocalWsServer(cfg, spawner, relay)
+
+    inst = seed_ready(spawner, "idle-1")
+    inst.ws = None
+    inst.ready = False
+    gate = asyncio.Event()
+    ws = FakeExtWs([json.dumps({"type": "ping"})], gate=gate)
+
+    handler_task = asyncio.create_task(server.handler(ws, "/ws?session_id=idle-1"))
+    try:
+        for _ in range(200):
+            if inst.ws is ws and inst.ready:
+                break
+            await asyncio.sleep(0.01)
+        inst.last_activity -= 61.0
+        gate.set()
+        for _ in range(200):
+            if any("pong" in s for s in ws.sent):
+                break
+            await asyncio.sleep(0.01)
+        with patch.object(spawner, "_kill_group"):
+            assert spawner.reap_abandoned() == [], (
+                "legacy relay: an idle rent kept alive only by extension pings "
+                "must not be reaped"
+            )
+    finally:
+        handler_task.cancel()
+        try:
+            await handler_task
+        except asyncio.CancelledError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_reconcile_destroy_runs_off_the_event_loop(tmp_path):
+    """destroy() in reconcile must not block the event loop (slow _kill_group)."""
+    cfg = make_cfg(tmp_path, max_sessions=3)
+    spawner = SpawnManager(cfg)
+    inst = seed_ready(spawner, "forgotten")
+    client = ProviderWsClient(cfg, spawner, MagicMock())
+    client.spawner._relay_lists_sessions = True
+
+    def slow_destroy(sid, reason):
+        time.sleep(0.3)
+        spawner._instances.pop(sid, None)
+
+    client._unlisted_misses["forgotten"] = 1
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        with patch.object(spawner, "destroy", side_effect=slow_destroy):
+            await client._on_message({"type": "ping", "active_sessions": []})
+    finally:
+        tick_task.cancel()
+        try:
+            await tick_task
+        except asyncio.CancelledError:
+            pass
+
+    assert ticks >= 5, (
+        f"event loop was blocked during reconcile destroy (ticks={ticks})"
+    )
