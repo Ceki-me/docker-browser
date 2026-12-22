@@ -745,11 +745,19 @@ class SpawnManager:
         return float(getattr(self.cfg, "abandon_timeout", 0) or self._abandon_timeout_s())
 
     def touch(self, session_id: str) -> None:
-        """Mark an instance as still in use (relay frame / extension frame)."""
+        """Mark an instance as still in use (relay frame / real ext frame).
+
+        Not called for the extension's own heartbeat pings: the offscreen
+        document pings every 30s (ws-heartbeat.ts) for as long as its
+        presence-WS is up, even after the relay forgot the session. Counting
+        those as activity made the abandoned-instance reaper dead in the
+        water — prod 40640 kept session 23865 alive for 21h on heartbeats.
+        """
         with self._lock:
             inst = self._instances.get(session_id)
             if inst is not None:
                 inst.last_activity = time.monotonic()
+
 
     def reap_abandoned(self, now: float | None = None) -> list[str]:
         """Destroy ready instances that have shown no sign of life for too long.
@@ -926,13 +934,30 @@ class SpawnManager:
             boot_no = self._boot_slot
 
         stagger = int(os.environ.get("CEKI_DAEMON_BOOT_STAGGER_S", "6"))
+        stagger_max = int(os.environ.get("CEKI_DAEMON_BOOT_STAGGER_MAX_S", "12"))
         if self.cfg.max_sessions > 1 and boot_no > 1 and stagger > 0:
-            delay = (boot_no - 1) * stagger
-            log.info("ensure[%s]: boot stagger %ds (slot %d)", session_id, delay, boot_no)
+            delay = min((boot_no - 1) * stagger, max(0, stagger_max))
+            log.info(
+                "ensure[%s]: boot stagger %ds (slot %d, cap %ds)",
+                session_id, delay, boot_no, stagger_max,
+            )
             # Sleep OUTSIDE the lock: with the delay holding self._lock, a slow
             # stagger blocks match_ws() (also under the lock) — the extension
             # can't bind while we're asleep and the relay times the rent out.
             time.sleep(delay)
+            # The watchdog (or session_ended) may have destroyed this instance
+            # while we slept. Without this re-check the sleeper wakes up and
+            # launches Xvfb + Chromes for a dead session — the orphan pair that
+            # wedged prod 40640 after every long stagger (watchdog logged
+            # `kill[...]: chrome_pid=None xvfb_pid=None`, then the spawn ran).
+            with self._lock:
+                still_mine = self._instances.get(session_id) is inst
+            if not still_mine:
+                log.warning(
+                    "ensure[%s]: instance destroyed during boot stagger — not spawning",
+                    session_id,
+                )
+                return None
         try:
             self._spawn_and_handshake(inst, params)
         except Exception as exc:
@@ -941,8 +966,15 @@ class SpawnManager:
             return None
         # Spawn + handshake finished: from here on the instance is a real,
         # usable rent and the abandoned-instance reaper may judge it by its
-        # activity clock.
+        # activity clock. Re-check ownership first: the handshake may have
+        # returned early because the instance was destroyed meanwhile.
         with self._lock:
+            if self._instances.get(session_id) is not inst:
+                log.warning(
+                    "ensure[%s]: instance destroyed during spawn — discarding",
+                    session_id,
+                )
+                return None
             inst.handshake_done = True
             inst.last_activity = time.monotonic()
         return inst
@@ -1458,6 +1490,13 @@ class SpawnManager:
                     "handshake: session %s destroyed while handshaking — skipping relaunch",
                     inst.session_id,
                 )
+                # The instance was destroyed while the run-phase Chrome was
+                # already launched (destroy() ran when chrome_pid was not yet
+                # set or before the launch). Kill the pair here, otherwise
+                # proc2 + its Xvfb stay alive as orphans holding a CDP port
+                # that destroy() already returned to the pool (prod 40640:
+                # 24030/24181/24198 all left Chromes on 9223).
+                self._kill_group(inst)
                 return
             log.warning("handshake: presence-WS not connected after handshake, relaunching run-phase Chrome once")
             # Recreate BOTH Xvfb and Chrome: the first Xvfb may already be dead
@@ -2196,6 +2235,9 @@ class ProviderWsClient:
         # reconnecting — observed on prod 43664/43665/43666/6341: silent at
         # 12:53, relay pong-timeout at 12:55, still dead 5h later.
         self._last_rx = time.monotonic()
+        # session_id -> consecutive relay pings that did not list it (see
+        # _reconcile_active_sessions).
+        self._unlisted_misses: dict[str, int] = {}
 
     @property
     def relay_url(self) -> str:
@@ -2221,6 +2263,33 @@ class ProviderWsClient:
             "locale": g.locale,
         }
 
+    def _reconcile_active_sessions(self, listed: set[str]) -> None:
+        """Reap instances the relay no longer lists in its ping.
+
+        The relay includes ``active_sessions`` in every ping. An instance that
+        is ready, handshaked, and missing from that list for two consecutive
+        pings is one the relay forgot (lost ``session_ended``, relay restart,
+        backend reaper) — destroy it instead of waiting for the abandon
+        timeout. One miss is tolerated so a transient state never kills a rent.
+        """
+        misses = self._unlisted_misses
+        for sid, inst in self.spawner.active().items():
+            if sid in listed:
+                misses.pop(sid, None)
+                self.spawner.touch(sid)
+                continue
+            if not inst.ready or not inst.handshake_done:
+                continue
+            n = misses.get(sid, 0) + 1
+            misses[sid] = n
+            if n >= 2:
+                log.warning(
+                    "relay ping does not list session %s (%d misses) — destroying leaked instance",
+                    sid, n,
+                )
+                misses.pop(sid, None)
+                self.spawner.destroy(sid, "relay_forgotten")
+
     async def send(self, msg: dict | str) -> None:
         ws = self.ws
         if ws is None or ws.state != 1:  # OPEN
@@ -2235,6 +2304,9 @@ class ProviderWsClient:
         mtype = msg.get("type")
         log.info("relay-in: type=%s sid=%s route_sid=%s", mtype, msg.get("session_id") or msg.get("event_id"), self.router.active_session_id())
         if mtype == "ping":
+            listed = msg.get("active_sessions")
+            if isinstance(listed, list):
+                self._reconcile_active_sessions({str(s) for s in listed})
             await self.send({"type": "pong"})
             return
         if mtype == "provider.alive_probe":
@@ -2452,6 +2524,10 @@ class ProviderWsClient:
                         "browser_flavor": provider_browser_flavor(),
                         "browser_name": provider_browser_name(),
                         "active_session_id": self.router.active_session_id(),
+                        # Every live instance, for reconnect reconciliation:
+                        # the relay checks each id against its own session map
+                        # and answers `session_ended` for the ones it forgot.
+                        "active_session_ids": sorted(self.spawner.active().keys()),
                         "geo": self._welcome_geo(),
                     })
                     # Concurrent message handling: a dedicated reader task
@@ -2584,18 +2660,21 @@ class LocalWsServer:
                 break
         try:
             async for raw in ws:
-                # Any frame from the extension proves the rent is alive — keep
-                # this instance out of the abandoned-instance reaper.
-                self.spawner.touch(inst.session_id)
                 try:
                     msg = json.loads(raw)
                 except Exception:
                     continue
                 mtype = msg.get("type")
-                # heartbeat / presence handled locally
+                # heartbeat / presence handled locally. A ping is NOT a sign of
+                # life for the reaper: the offscreen doc pings every 30s even
+                # after the relay forgot the session (prod 40640: session 23865
+                # lived 21h on heartbeats alone). Real work below does touch.
                 if mtype == "ping":
                     await ws.send(json.dumps({"type": "pong"}))
                     continue
+                # Any other frame from the extension proves the rent is alive —
+                # keep this instance out of the abandoned-instance reaper.
+                self.spawner.touch(inst.session_id)
                 if mtype == "welcome":
                     # The extension announces itself. Its welcome must NOT be
                     # forwarded to the relay: the relay (providerRouter) treats
